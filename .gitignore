@@ -1,21 +1,22 @@
+
 # Python
 __pycache__/
 *.py[cod]
-*.egg-info/
-
-# Virtual environment
 .venv/
-venv/
+.pytest_cache/
+*.egg-info/
 
 # IDE
 .idea/
+.vscode/
 
-# Testing
-.pytest_cache/
-.coverage
-
-# Environment variables
+# Environment
 .env
+.env.*
 
-# Local application data
-data/
+# Generated data
+*.db
+*.sqlite
+*.sqlite3
+thumbnails/
+cache/
