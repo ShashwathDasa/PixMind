@@ -1,80 +1,187 @@
+import shutil
+
+import pytest
 from PIL import Image
 
+import pixmind.database.connection as db_connection
+
+from pixmind.database.schema import create_tables
+from pixmind.database.repository import register_drive
+from pixmind.database.connection import get_connection
 from pixmind.ingestion import ingest_directory
 
 
-def test_ingest_directory_returns_metadata_for_images(tmp_path):
-    # Arrange: Create sample files
-    jpg_file = tmp_path / "photo.jpg"
-    png_file = tmp_path / "family.png"
-    pdf_file = tmp_path / "document.pdf"
+@pytest.fixture
+def test_database(tmp_path, monkeypatch):
+    """
+    Give every test its own temporary SQLite database.
+    This prevents tests from affecting the real PixMind database.
+    """
+    database_path = tmp_path / "test_pixmind.db"
 
-    jpg_file.write_text("Sample photo content")
-    png_file.write_text("Sample family photo")
-    pdf_file.write_text("Sample document")
+    monkeypatch.setattr(
+        db_connection,
+        "DATABASE_DIR",
+        tmp_path
+    )
 
-    # Act: Execute ingestion
-    results = ingest_directory(tmp_path)
+    monkeypatch.setattr(
+        db_connection,
+        "DATABASE_PATH",
+        database_path
+    )
 
-    # Assert: Verify results
-    assert len(results) == 2
+    create_tables()
 
-    filenames = [item["filename"] for item in results]
-
-    assert "photo.jpg" in filenames
-    assert "family.png" in filenames
-    assert "document.pdf" not in filenames
-
-    # Verify metadata fields
-    for item in results:
-        assert "filename" in item
-        assert "full_path" in item
-        assert "extension" in item
-        assert "file_size" in item
-        assert "modified_time" in item
+    return database_path
 
 
-def test_ingest_valid_images(tmp_path):
-    Image.new("RGB", (800, 600), "blue").save(tmp_path / "holiday.jpg")
-    Image.new("RGB", (400, 400), "red").save(tmp_path / "family.png")
-
-    results = ingest_directory(tmp_path)
-
-    assert len(results) == 2
-
-    holiday = next(item for item in results if item["filename"] == "holiday.jpg")
-
-    assert holiday["is_valid_image"] is True
-    assert holiday["width"] == 800
-    assert holiday["height"] == 600
-    assert holiday["format"] == "JPEG"
-    assert holiday["camera_make"] is None
-    assert holiday["latitude"] is None
+def create_test_image(file_path):
+    """Create a small valid JPEG image."""
+    image = Image.new("RGB", (100, 100), color="red")
+    image.save(file_path, format="JPEG")
 
 
-def test_ingest_invalid_image(tmp_path):
-    invalid_file = tmp_path / "broken.jpg"
-    invalid_file.write_text("This is not an image")
+def test_ingest_valid_image(test_database, tmp_path):
+    photo_directory = tmp_path / "photos"
+    photo_directory.mkdir()
 
-    results = ingest_directory(tmp_path)
+    image_path = photo_directory / "holiday.jpg"
+    create_test_image(image_path)
+
+    drive_id = register_drive("volume-valid-001", "Test Drive")
+
+    results = ingest_directory(
+        photo_directory,
+        drive_id
+    )
 
     assert len(results) == 1
-    assert results[0]["is_valid_image"] is False
-    assert results[0]["error"] is not None
+    assert results[0]["validation_status"] == "valid"
+    assert results[0]["photo_id"] is not None
+
+    with get_connection() as connection:
+        photos = connection.execute(
+            "SELECT * FROM photos"
+        ).fetchall()
+
+        files = connection.execute(
+            "SELECT * FROM files"
+        ).fetchall()
+
+    assert len(photos) == 1
+    assert len(files) == 1
+    assert files[0]["photo_id"] == photos[0]["photo_id"]
 
 
-def test_ingest_ignores_unsupported_files(tmp_path):
-    Image.new("RGB", (800, 600)).save(tmp_path / "photo.jpg")
+def test_duplicate_images_across_two_drives(test_database, tmp_path):
+    drive_a_directory = tmp_path / "drive_a"
+    drive_b_directory = tmp_path / "drive_b"
 
-    (tmp_path / "document.pdf").write_text("Not an image")
+    drive_a_directory.mkdir()
+    drive_b_directory.mkdir()
 
-    results = ingest_directory(tmp_path)
+    image_a = drive_a_directory / "holiday.jpg"
+    image_b = drive_b_directory / "backup.jpg"
+
+    create_test_image(image_a)
+
+    # Make an exact copy of the original file.
+    shutil.copyfile(image_a, image_b)
+
+    drive_a_id = register_drive("volume-duplicate-a", "Drive A")
+    drive_b_id = register_drive("volume-duplicate-b", "Drive B")
+
+    results_a = ingest_directory(drive_a_directory, drive_a_id)
+    results_b = ingest_directory(drive_b_directory, drive_b_id)
+
+    photo_id_a = results_a[0]["photo_id"]
+    photo_id_b = results_b[0]["photo_id"]
+
+    assert photo_id_a == photo_id_b
+
+    with get_connection() as connection:
+        photos = connection.execute(
+            "SELECT * FROM photos"
+        ).fetchall()
+
+        files = connection.execute(
+            "SELECT * FROM files"
+        ).fetchall()
+
+    assert len(photos) == 1
+    assert len(files) == 2
+
+
+def test_ingest_corrupted_image(test_database, tmp_path):
+    photo_directory = tmp_path / "corrupted_photos"
+    photo_directory.mkdir()
+
+    corrupted_image = photo_directory / "corrupted.jpg"
+    corrupted_image.write_text(
+        "This is not a valid image",
+        encoding="utf-8"
+    )
+
+    drive_id = register_drive(
+        "volume-corrupted-001",
+        "Corrupted Drive"
+    )
+
+    results = ingest_directory(
+        photo_directory,
+        drive_id
+    )
 
     assert len(results) == 1
-    assert results[0]["filename"] == "photo.jpg"
+    assert results[0]["validation_status"] == "invalid"
+    assert results[0]["photo_id"] is None
+    assert results[0]["checksum"] is not None
+
+    with get_connection() as connection:
+        files = connection.execute(
+            "SELECT * FROM files"
+        ).fetchall()
+
+        photos = connection.execute(
+            "SELECT * FROM photos"
+        ).fetchall()
+
+    assert len(files) == 1
+    assert files[0]["photo_id"] is None
+    assert files[0]["validation_status"] == "invalid"
+    assert len(photos) == 0
 
 
-def test_ingest_empty_directory(tmp_path):
-    results = ingest_directory(tmp_path)
+def test_repeated_scan_does_not_create_duplicate_records(
+        test_database,
+        tmp_path
+):
+    photo_directory = tmp_path / "repeat_photos"
+    photo_directory.mkdir()
 
-    assert results == []
+    image_path = photo_directory / "holiday.jpg"
+    create_test_image(image_path)
+
+    drive_id = register_drive(
+        "volume-repeat-001",
+        "Repeat Drive"
+    )
+
+    first_scan = ingest_directory(photo_directory, drive_id)
+    second_scan = ingest_directory(photo_directory, drive_id)
+
+    # The same physical file should retain its file ID.
+    assert first_scan[0]["file_id"] == second_scan[0]["file_id"]
+
+    with get_connection() as connection:
+        photos = connection.execute(
+            "SELECT * FROM photos"
+        ).fetchall()
+
+        files = connection.execute(
+            "SELECT * FROM files"
+        ).fetchall()
+
+    assert len(photos) == 1
+    assert len(files) == 1
